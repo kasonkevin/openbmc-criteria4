@@ -1,7 +1,14 @@
 <template>
   <div class="container-fluid px-4">
-    <h1 class="page-title mt-3">Host Console Logs</h1>
-    <p class="text-muted">Monitor host console output for configurable string patterns</p>
+    <div class="d-flex justify-content-between align-items-center mt-3">
+      <div>
+        <h1 class="page-title">Host Console Logs</h1>
+        <p class="text-muted">Monitor host console output for configurable string patterns</p>
+      </div>
+      <button class="btn btn-danger" @click="downloadSOSReport">
+        📥 Download SOS Diagnostic Bundle
+      </button>
+    </div>
 
     <div class="card mt-4">
       <div class="card-header bg-dark text-white">
@@ -77,7 +84,38 @@ export default {
       this.items = [];
     }
   },
+    downloadSOSReport() {
+      if (this.items.length === 0) {
+        alert("No host console events to export.");
+        return;
+      }
 
+      let reportContent = "==================================================\n";
+      reportContent += "OpenBMC SOS Diagnostic Report (Exported from Web UI)\n";
+      reportContent += `Export Time: ${new Date().toLocaleString()}\n`;
+      reportContent += "==================================================\n\n";
+
+      this.items.forEach((item, index) => {
+        reportContent += `[Event ${index + 1}]\n`;
+        reportContent += `Timestamp: ${item.date}\n`;
+        reportContent += `Rule Matched: ${item.rule}\n`;
+        reportContent += `Context:\n${item.context}\n`;
+        reportContent += "--------------------------------------------------\n";
+      });
+
+      const blob = new Blob([reportContent], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      link.download = `SOS_Report_${timestamp}.txt`;
+      
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    },
     formatDate(date) {
       if (!date) return '';
       return new Date(date).toLocaleString();
