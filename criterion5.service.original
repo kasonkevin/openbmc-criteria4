@@ -1,0 +1,19 @@
+# /usr/lib/systemd/system/criterion5.service
+[Unit]
+Description=Criterion 5 service health monitor (observation only)
+After=dbus.service xyz.openbmc_project.Logging.service
+ConditionPathExists=/run/criterion5.pin
+
+[Service]
+ExecStart=/usr/bin/criterion5
+StateDirectory=criterion5
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

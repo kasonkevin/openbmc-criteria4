@@ -1,0 +1,273 @@
+#!/usr/bin/python3 -I
+"""Local lab monitor. No service control unless explicitly armed for a demo."""
+import argparse
+import fcntl
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import ssl
+import subprocess
+import time
+
+WEB = "bmcweb.service"
+DEMO = "health-demo.service"
+CONTROL = "health-control.service"
+HOST = "host-console-monitor.service"
+TEMP = "CPU_Temp"
+STATE = Path("/var/lib/criterion5")
+RUN = Path("/run")
+SYSTEMCTL = "/usr/bin/systemctl"
+BUS = "/usr/bin/busctl"
+LOG = "xyz.openbmc_project.Logging"
+SENSOR = ("xyz.openbmc_project.CpuTemperatureMonitor",
+          "/xyz/openbmc_project/sensors/temperature/CPU_Temp")
+RESTART = {
+    WEB: (SYSTEMCTL, "--no-block", "restart", "bmcweb.service"),
+    DEMO: (SYSTEMCTL, "--no-block", "restart", "health-demo.service"),
+}
+
+
+def stamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def command(*args):
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=0.7, text=True)
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        pass
+    return None
+
+
+def unit(name):
+    text = command(SYSTEMCTL, "show", "--property=Id,LoadState,ActiveState,"
+                   "Result,MainPID,Restart,InvocationID", name)
+    fields = dict(line.split("=", 1) for line in (text or "").splitlines() if "=" in line)
+    if fields.get("Id") != name or fields.get("LoadState") != "loaded":
+        return {}
+    return fields
+
+
+def temperature():
+    # The custom provider updates both properties every two seconds.
+    def read(prop):
+        # busctl get-property ignores --auto-start on systemd 259. Use call.
+        result = command(BUS, "--auto-start=no", "call", *SENSOR,
+                         "org.freedesktop.DBus.Properties", "Get", "ss",
+                         "xyz.openbmc_project.Sensor.Value", prop)
+        return result[2:] if result and result.startswith("v ") else ""
+    value, updated = read("Value"), read("UpdatedTime")
+    if not re.fullmatch(r"d -?\d+(?:\.\d+)?", value) or not re.fullmatch(r"t \d+", updated):
+        return None
+    degrees = float(value[2:])
+    age = time.time() - int(updated[2:]) / 1_000_000
+    if math.isfinite(degrees) and 0 <= degrees <= 100 and -1 <= age <= 8:
+        return degrees
+    return None
+
+
+def expired(*_):
+    raise TimeoutError("ServiceRoot deadline")
+
+
+def redfish(port, pin):
+    # Pin the exact, operator-verified leaf certificate before sending any HTTP.
+    # No credentials, redirects, DNS hostnames or proxy settings.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=1, context=ctx)
+    signal.setitimer(signal.ITIMER_REAL, 1.8)
+    try:
+        conn.connect()
+        if hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest() != pin:
+            return "pin_error"
+        conn.request("GET", "/redfish/v1/", headers={"Accept": "application/json"})
+        res = conn.getresponse()
+        if res.status != 200:
+            return "HTTP_" + str(res.status)
+        raw = res.read(65537)
+        if len(raw) > 65536:
+            return "oversize"
+        obj = json.loads(raw)
+        if (isinstance(obj, dict) and obj.get("@odata.id") in ("/redfish/v1", "/redfish/v1/")
+                and obj.get("Id") == "RootService"
+                and re.fullmatch(r"#ServiceRoot\.v\d+_\d+_\d+\.ServiceRoot", str(obj.get("@odata.type")))
+                and re.fullmatch(r"\d+\.\d+\.\d+", str(obj.get("RedfishVersion")))):
+            return "HTTP_200_valid"
+        return "invalid_payload"
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return "probe_error"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        conn.close()
+
+
+def heartbeat(name, info):
+    # A fresh response from the current process, not just an active unit.
+    try:
+        file = RUN / name.removesuffix(".service") / "heartbeat"
+        fd = os.open(file, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            pid, invocation, tick = stream.read(128).decode("ascii").split()
+        return (pid == info.get("MainPID") and pid != "0" and
+                invocation == info.get("InvocationID") and 0 <= time.monotonic() - float(tick) < 3)
+    except (OSError, ValueError):
+        return False
+
+
+def database():
+    db = sqlite3.connect(STATE / "events.sqlite", timeout=1)
+    db.execute("PRAGMA synchronous=FULL")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS incident(
+            unit TEXT PRIMARY KEY, spent INTEGER NOT NULL, kind TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS evidence(
+            id INTEGER PRIMARY KEY, utc TEXT, tick REAL, unit TEXT, event TEXT,
+            detail TEXT, delivery TEXT);
+    """)
+    return db
+
+
+def record(db, name, event, detail, publish=False):
+    return db.execute("INSERT INTO evidence(utc,tick,unit,event,detail,delivery) VALUES(?,?,?,?,?,?)",
+                      (stamp(), time.monotonic(), name, event, detail,
+                       "queued" if publish else "local")).lastrowid
+
+
+def transition(db, name, event, detail):
+    with db:
+        if event == "recovered":
+            changed = db.execute("DELETE FROM incident WHERE unit=?", (name,)).rowcount
+        else:
+            changed = db.execute("INSERT OR IGNORE INTO incident VALUES(?,0,?)", (name, event)).rowcount
+            # A bad GET can precede a real crash. Preserve the budget and
+            # record that escalation once; never downgrade on a slow startup.
+            if not changed and event == "failed":
+                changed = db.execute("UPDATE incident SET kind='failed' WHERE unit=? "
+                                     "AND kind='probe_error'", (name,)).rowcount
+        if changed:
+            record(db, name, event, detail, publish=True)
+
+
+def restart_once(db, name, info, enabled):
+    if not enabled or name not in RESTART or info.get("Restart") != "no":
+        return
+    if name == WEB and unit("bmcweb.socket").get("ActiveState") != "inactive":
+        return
+    # Recheck just before committing the budget. Never replay an uncertain call.
+    if info.get("ActiveState") != "failed" or unit(name) != info:
+        return
+    incident = db.execute("SELECT spent FROM incident WHERE unit=?", (name,)).fetchone()
+    if incident is None or incident[0] >= 2:
+        return
+    if incident[0] == 1:
+        with db:
+            db.execute("UPDATE incident SET spent=2 WHERE unit=?", (name,))
+            record(db, name, "retry_limit_reached", "retry limit reached (1 restart per incident)", publish=True)
+        print(f"{name}: retry limit reached (1 restart per incident)", flush=True)
+        return
+    with db:
+        db.execute("UPDATE incident SET spent=1 WHERE unit=?", (name,))
+        seq = record(db, name, "restart_attempt", "reserved; outcome unknown")
+    result = command(*RESTART[name])
+    with db:
+        db.execute("UPDATE evidence SET detail=? WHERE id=?",
+                   ("submitted" if result is not None else "error or timeout", seq))
+
+
+def publish(db):
+    # Logging.Create is local even during a bmcweb outage. Keep the durable
+    # entry if the response is lost. Never blindly repeat a non-idempotent call.
+    for seq, name, event in db.execute(
+            "SELECT id,unit,event FROM evidence WHERE delivery='queued' ORDER BY id LIMIT 3").fetchall():
+        level = "Informational" if event == "recovered" else "Warning"
+        with db:
+            db.execute("UPDATE evidence SET delivery='unconfirmed' WHERE id=?", (seq,))
+        result = command(BUS, "--auto-start=no", "call", LOG, "/xyz/openbmc_project/logging",
+                         LOG + ".Create", "Create", "ssa{ss}", f"SERVICE_STATE|{name}|{event}",
+                         LOG + ".Entry.Level." + level, "0")
+        if result is not None:
+            with db:
+                db.execute("UPDATE evidence SET delivery=? WHERE id=?", (result or "ack", seq))
+        else:
+            print("Logging.Create unconfirmed for evidence", seq, flush=True)
+
+
+def sample(db, args, pin):
+    row = {"utc": stamp(), "tick": time.monotonic()}
+    names = (WEB, DEMO, CONTROL) if args.demo else (WEB, HOST)
+    for name in names:
+        info = unit(name)
+        state = info.get("ActiveState", "unreadable")
+        row[name] = state
+        if state == "failed":
+            transition(db, name, "failed", info.get("Result", "failed"))
+            restart_once(db, name, info, args.isolated_web if name == WEB else args.demo)
+        elif state == "active":
+            if name == WEB:
+                row["redfish"] = redfish(18080 if args.isolated_web else 443, pin)
+                ok = row["redfish"] == "HTTP_200_valid"
+                if not ok and unit(name).get("ActiveState") == "active":
+                    transition(db, name, "probe_error", row["redfish"])
+            elif name in (DEMO, CONTROL):
+                ok = row[name + ".ready"] = heartbeat(name, info)
+            else:
+                ok = True
+            if ok:
+                transition(db, name, "recovered", "functional" if name != HOST else "active")
+        # inactive, transitional and unreadable are not evidence of failure or recovery.
+    row[TEMP] = temperature()
+    if row[TEMP] is None:
+        transition(db, TEMP, "probe_error", "invalid, missing or stale temperature")
+    else:
+        transition(db, TEMP, "recovered", str(row[TEMP]))
+    print(json.dumps(row), flush=True)
+    publish(db)
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--demo", action="store_true", help="arm health-demo only")
+    parser.add_argument("--isolated-web", action="store_true", help="also arm isolated bmcweb")
+    parser.add_argument("--evidence", action="store_true", help="print local evidence and exit")
+    parser.add_argument("--pin-file", type=Path, default=RUN / "criterion5.pin")
+    args = parser.parse_args()
+    if args.evidence:
+        db = sqlite3.connect(f"file:{STATE}/events.sqlite?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        for event in db.execute("SELECT * FROM evidence ORDER BY id"):
+            print(json.dumps(dict(event)))
+        db.close()
+        return
+    if args.isolated_web and not args.demo:
+        parser.error("--isolated-web requires --demo")
+    pin = args.pin_file.read_text().strip().lower()
+    if not re.fullmatch("[a-f0-9]{64}", pin):
+        parser.error("expected verified SHA-256 certificate fingerprint, hex without colons")
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    signal.signal(signal.SIGALRM, expired)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db = database()
+        try:
+            while True:
+                deadline = time.monotonic() + 5
+                sample(db, args, pin)
+                time.sleep(max(0, deadline - time.monotonic()))
+        finally:
+            db.close()
+
+
+if __name__ == "__main__":
+    main()
